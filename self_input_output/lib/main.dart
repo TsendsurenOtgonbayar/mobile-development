@@ -52,23 +52,19 @@ class AuthGate extends StatelessWidget {
     return StreamBuilder<User?>(
       stream: FirebaseAuth.instance.authStateChanges(),
       builder: (context, snapshot) {
-        // 1. Анх нэвтрэлтийн төлөв шалгаж байх үед
         if (snapshot.connectionState == ConnectionState.waiting) {
           return const Scaffold(
             body: Center(child: CircularProgressIndicator()),
           );
         }
-        // 2. Алдаа гарсан бол
         if (snapshot.hasError) {
           return const Scaffold(
             body: Center(child: Text('Нэвтрэлтийн төлөв шалгахад алдаа гарлаа.')),
           );
         }
-        // 3. Хэрэглэгч нэвтэрсэн байвал HomeScreen
         if (snapshot.hasData && snapshot.data != null) {
           return const MainPage();
         }
-        // 4. Нэвтрээгүй бол LoginScreen
         return const OnboardingScreen();
       },
     );

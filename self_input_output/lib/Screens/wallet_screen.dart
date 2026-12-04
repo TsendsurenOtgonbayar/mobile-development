@@ -440,7 +440,6 @@ class _BillDetailState extends State<_BillDetails> {
   int _selectedIndex = 0;
   bool _showDetails = true;
 
-  // priceCents нь центээр илэрхийлсэн үнэ. Жишээ нь 1199 × 0.08 → 96 цент.
   int huraamj(int priceCents) => (priceCents * widget.fee).round();
 
   @override
