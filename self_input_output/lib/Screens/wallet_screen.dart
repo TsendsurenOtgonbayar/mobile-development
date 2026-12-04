@@ -1,3 +1,4 @@
+import 'package:cloud_firestore/cloud_firestore.dart' show FirebaseFirestore;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_svg/flutter_svg.dart';
@@ -15,6 +16,10 @@ import '../utils/formatters.dart';
 const Color _green = Color(0xFF3DB27A);
 const Color _red = Color(0xFFFF6B5E);
 const Color _tileBg = Color(0xFFF1F6F6);
+
+const int _billDetails = 3;
+const int _billConfirmation = 4;
+const int _billReceipt = 5;
 
 class WalletScreen extends StatefulWidget {
   final bool hasUnreadNotifications;
@@ -40,11 +45,13 @@ class _WalletScreenState extends State<WalletScreen> {
   late final Stream<List<PendingPayment>> _pendingStream =
       _pendingService.watchPending();
   late final _wallet = WalletService(_user.uid);
-
+  
   final Set<String> _payingIds = {};
   int _tabIndex = 0;
   int _sheetMode = 0;
   int _chargeTab = 0;
+  PendingPayment? _selectedBill;
+  TransactionItem? _receipt;
 
   String get _title {
     switch (_sheetMode) {
@@ -52,13 +59,29 @@ class _WalletScreenState extends State<WalletScreen> {
         return _chargeTab == 0 ? 'Түрийвч цэнэглэх' : 'Түрийвчтэй холбох';
       case 2:
         return 'Төлбөр нэмэх';
+      case _billDetails:
+        return 'Bill Details';
+      case _billConfirmation:
+      case _billReceipt:
+        return 'Bill Payment';
       default:
         return 'Түрийвч';
     }
   }
 
-  // Нэг шат буцна: Аккаунт tab -> Картууд -> Wallet -> өмнөх хуудас
+  // Баталгаажуулалтаас буцахад сонголтоо хадгална. Баримтаас жагсаалт руу буцна.
   VoidCallback? get _backAction {
+    if (_payingIds.isNotEmpty) return null;
+    if (_sheetMode == _billConfirmation) {
+      return () => setState(() => _sheetMode = _billDetails);
+    }
+    if (_sheetMode == _billDetails || _sheetMode == _billReceipt) {
+      return () => setState(() {
+        _selectedBill = null;
+        _receipt = null;
+        _sheetMode = 0;
+      });
+    }
     if (_sheetMode != 0) {
       return () => setState(() {
             if (_sheetMode == 1 && _chargeTab == 1) {
@@ -72,31 +95,83 @@ class _WalletScreenState extends State<WalletScreen> {
         (Navigator.canPop(context) ? () => Navigator.pop(context) : null);
   }
 
-  Future<void> _pay(PendingPayment p) async {
-    if (_payingIds.contains(p.id)) return;
-    setState(() => _payingIds.add(p.id));
+  Future<void> _pay(PendingPayment bill, int feeCents, String method) async {
+    if (_sheetMode != _billConfirmation || _payingIds.contains(bill.id)) return;
+    setState(() => _payingIds.add(bill.id));
 
     try {
-      await _pendingService.pay(p);
+      final db = FirebaseFirestore.instance;
+      final userDoc = db.collection('users').doc(_user.uid);
+      final pendingDoc = userDoc.collection('pending_payments').doc(bill.id);
+      final expenseDoc = userDoc.collection('transactions').doc();
+      final priceCents = (bill.amount * 100).round();
+      final transactions=await _stream.first;
+      if (_wallet.getBalance(transactions)<bill.amount) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Үлдэгдэл хүрэлцэхгүй байна.')),
+        );
+        return; 
+      }
+      final receipt = await db.runTransaction<TransactionItem?>((tx) async {
+        final pending = await tx.get(pendingDoc);
+        final data = pending.data();
+        if (data == null) return null;
+
+        if (data['amount'] != bill.amount || data['title'] != bill.title) {
+          throw StateError('Төлбөр өөрчлөгдсөн байна. Жагсаалтаас дахин нээнэ үү.');
+        }
+        final expense = TransactionItem(
+          id: expenseDoc.id,
+          title: bill.title,
+          date: DateTime.now(),
+          amount: (priceCents + feeCents) / 100,
+          isIncome: false,
+        );
+        tx.set(expenseDoc, {
+          ...expense.toMap(),
+          'billId': bill.id,
+          'price': priceCents / 100,
+          'fee': feeCents / 100,
+          'paymentMethod': method,
+        });
+        tx.delete(pendingDoc);
+        return expense;
+      });
+
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('${p.title} төлөгдлөө')),
-      );
+      if (receipt == null) {
+        setState(() {
+          _selectedBill = null;
+          _sheetMode = 0;
+        });
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Энэ төлбөр хүлээгдэж буй жагсаалтад алга байна.')),
+        );
+        return;
+      }
+      setState(() {
+        _receipt = receipt;
+        _sheetMode = _billReceipt;
+      });
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('Төлөхөд алдаа гарлаа: $e')),
       );
     } finally {
-      if (mounted) setState(() => _payingIds.remove(p.id));
+      if (mounted) setState(() => _payingIds.remove(bill.id));
     }
   }
 
   @override
   Widget build(BuildContext context) {
     final topPadding = MediaQuery.of(context).padding.top;
+    final billOpen = _selectedBill != null;
+    // MainPage нь IndexedStack ашигладаг. Android-ын буцах товчийг зөвхөн
+    // түрийвч харагдаж, төлбөрийн алхам нээлттэй үед энд хүлээн авна.
+    final handlePhoneBack = billOpen && Visibility.of(context);
 
-    return Scaffold(
+    final screen = Scaffold(
       backgroundColor: Colors.white,
       body: Stack(
         children: [
@@ -122,6 +197,21 @@ class _WalletScreenState extends State<WalletScreen> {
                   hasUnreadNotifications: widget.hasUnreadNotifications,
                   onNotificationTap: widget.onNotificationTap,
                   onBack: _backAction,
+                  trailing: billOpen
+                      ? PopupMenuButton<int>(
+                          tooltip: 'Төлбөрийн цэс',
+                          enabled: _payingIds.isEmpty,
+                          icon: const Icon(Icons.more_horiz, color: Colors.white),
+                          itemBuilder: (context) => const [
+                            PopupMenuItem(value: 0, child: Text('Төлбөрийн жагсаалт')),
+                          ],
+                          onSelected: (_) => setState(() {
+                            _selectedBill = null;
+                            _receipt = null;
+                            _sheetMode = 0;
+                          }),
+                        )
+                      : null,
                 ),
                 const SizedBox(height: 40),
                 Expanded(child: _buildSheet()),
@@ -130,6 +220,13 @@ class _WalletScreenState extends State<WalletScreen> {
           ),
         ],
       ),
+    );
+    return PopScope<Object?>(
+      canPop: !handlePhoneBack,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && handlePhoneBack) _backAction?.call();
+      },
+      child: screen,
     );
   }
 
@@ -153,13 +250,19 @@ class _WalletScreenState extends State<WalletScreen> {
             _tabIndex = 1; 
           }),
         );
-      case 3:
-        return _BillDetails(// end 
-
-        );
-      case 4:
-        return _BillPayment( // end
-
+      case _billDetails:
+      case _billConfirmation:
+      case _billReceipt:
+        final bill = _selectedBill!;
+        return _BillDetails(
+          key: ValueKey(bill.id),
+          payment: bill,
+          fee: 0.08, 
+          stage: _sheetMode,
+          receipt: _receipt,
+          busy: _payingIds.contains(bill.id),
+          onDone: () => setState(() => _sheetMode = _billConfirmation),
+          onConfirm: (feeCents, method) => _pay(bill, feeCents, method),
         );
       case 0:
       default:
@@ -190,6 +293,10 @@ class _WalletScreenState extends State<WalletScreen> {
             (sum, e) => sum + (e.isIncome ? e.amount : -e.amount),
           );
 
+          // Бүхэл дүнгийн өмнөх бичлэгийг хадгалж, бутархай үлдэгдлийг центээр үзүүлнэ.
+          final balanceText = balance == balance.truncateToDouble()
+              ? formatMoney(balance)
+              : balance.toStringAsFixed(2);
           return Column(
             children: [
               const SizedBox(height: 28),
@@ -199,7 +306,7 @@ class _WalletScreenState extends State<WalletScreen> {
               ),
               const SizedBox(height: 8),
               Text(
-                '\$${formatMoney(balance)}',
+                '\$$balanceText',
                 style: const TextStyle(
                   fontSize: 32,
                   fontWeight: FontWeight.w800,
@@ -283,8 +390,19 @@ class _WalletScreenState extends State<WalletScreen> {
             final p = pending[i];
             return _PendingRow(
               payment: p,
-              // Төлж байх үед товч идэвхгүй болно
-              onPay: _payingIds.contains(p.id) ? null : () => _pay(p),
+              onPay: () {
+                if (!(p.amount * 100).isFinite || p.amount < 0.005) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(content: Text('Төлбөрийн дүн буруу байна.')),
+                  );
+                  return;
+                }
+                setState(() {
+                  _selectedBill = p;
+                  _receipt = null;
+                  _sheetMode = _billDetails;
+                });
+              },
             );
           },
         );
@@ -293,7 +411,331 @@ class _WalletScreenState extends State<WalletScreen> {
   }
 }
 
-//  Түрийвч цэнэглэх (Картууд / Аккаунт) 
+class _BillDetails extends StatefulWidget {
+  final PendingPayment payment;
+  final int stage;
+  final TransactionItem? receipt;
+  final bool busy;
+  final double fee;
+  final VoidCallback onDone;
+  final Future<void> Function(int feeCents, String method) onConfirm;
+
+  const _BillDetails({
+    super.key,
+    required this.payment,
+    required this.stage,
+    required this.receipt,
+    required this.busy,
+    required this.onDone,
+    required this.onConfirm,
+    required this.fee,
+  }) : assert(fee >= 0 && fee <= 1);
+
+  @override
+  State<_BillDetails> createState() => _BillDetailState();
+}
+
+class _BillDetailState extends State<_BillDetails> {
+  static const _methods = ['Дебит карт', 'Түрийвч'];
+  int _selectedIndex = 0;
+  bool _showDetails = true;
+
+  // priceCents нь центээр илэрхийлсэн үнэ. Жишээ нь 1199 × 0.08 → 96 цент.
+  int huraamj(int priceCents) => (priceCents * widget.fee).round();
+
+  @override
+  Widget build(BuildContext context) {
+    final bill = widget.payment;
+    final receipt = widget.receipt;
+    final method = _methods[_selectedIndex];
+    final isDetails = widget.stage == _billDetails;
+    final isConfirmation = widget.stage == _billConfirmation;
+
+    final priceCents = (bill.amount * 100).round();
+    final feeCents = huraamj(priceCents);
+    final price = '\$ ${(priceCents / 100).toStringAsFixed(2)}';
+    final fee = '\$ ${(feeCents / 100).toStringAsFixed(2)}';
+    final total = '\$ ${((priceCents + feeCents) / 100).toStringAsFixed(2)}';
+
+    final dates = MaterialLocalizations.of(context);
+    // Эхний дэлгэцэд төлөх ёстой өдрийг, баримтад зарлага бүртгэсэн өдрийг харуулна.
+    final date = dates.formatShortDate(receipt?.date ?? bill.dueDate);
+    final time = receipt == null
+        ? ''
+        : TimeOfDay.fromDateTime(receipt.date).format(context);
+    final billIcon = CircleAvatar(
+      radius: 32,
+      backgroundColor: const Color(0xFFFAFAFA),
+      child: Icon(
+        bill.icon,
+        size: 32,
+        color: bill.iconKey == 'youtube' ? const Color(0xFFD92323) : AppColors.primary,
+      ),
+    );
+
+    return _SheetShell(
+      child: Column(
+        children: [
+          Expanded(
+            child: ListView(
+              key: ValueKey(widget.stage),
+              padding: const EdgeInsets.fromLTRB(26, 24, 26, 16),
+              children: [
+                if (isDetails) ...[
+                  Row(
+                    children: [
+                      billIcon,
+                      const SizedBox(width: 16),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              bill.title,
+                              style: const TextStyle(
+                                fontSize: 18,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                            const SizedBox(height: 4),
+                            Text(date, style: const TextStyle(color: Colors.grey)),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 30),
+                ] else if (isConfirmation) ...[
+                  const SizedBox(height: 12),
+                  Center(child: billIcon),
+                  const SizedBox(height: 18),
+                  Text.rich(
+                    TextSpan(
+                      children: [
+                        const TextSpan(text: 'You will pay '),
+                        TextSpan(
+                          text: bill.title,
+                          style: const TextStyle(
+                            color: AppColors.primary,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                        TextSpan(
+                          text: _selectedIndex == 0
+                              ? '\nwith your debit card'
+                              : '\nwith your wallet',
+                        ),
+                      ],
+                    ),
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(fontSize: 19, height: 1.35),
+                  ),
+                  const SizedBox(height: 34),
+                ] else if (receipt != null) ...[
+                  const Text(
+                    'Амжилттай төлөгдлөө',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 22,
+                      fontWeight: FontWeight.bold,
+                      color: AppColors.primary,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    bill.title,
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(fontSize: 16),
+                  ),
+                  const SizedBox(height: 8),
+                  const Icon(Icons.check_circle, size: 32, color: AppColors.primary),
+                  const SizedBox(height: 12),
+                  Material(
+                    type: MaterialType.transparency,
+                    child: ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text(
+                        'Гүйлгээний дэлгэрэнгүй',
+                        style: TextStyle(fontWeight: FontWeight.bold),
+                      ),
+                      trailing: Icon(_showDetails ? Icons.expand_less : Icons.expand_more),
+                      onTap: () => setState(() => _showDetails = !_showDetails),
+                    ),
+                  ),
+                  if (_showDetails) ...[
+                    _infoRow('Төлбөрийн хэрэгсэл', method),
+                    _infoRow('Төлөв', 'Хийгдсэн', valueColor: AppColors.primary),
+                    _infoRow('Цаг', time),
+                    _infoRow('Огноо', date),
+                    _infoRow(
+                      'Гүйлгээний дугаар',
+                      receipt.id,
+                      trailing: IconButton(
+                        tooltip: 'Гүйлгээний дугаар хуулах',
+                        icon: const Icon(Icons.copy, size: 18, color: AppColors.primary),
+                        onPressed: () async {
+                          await Clipboard.setData(ClipboardData(text: receipt.id));
+                          if (!context.mounted) return;
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(content: Text('Гүйлгээний дугаарыг хууллаа.')),
+                          );
+                        },
+                      ),
+                    ),
+                    const Divider(),
+                  ],
+                ],
+
+                _infoRow('Үнэ', price),
+                _infoRow('Хураамж', fee),
+                const Divider(height: 22),
+                _infoRow('Нийт', total, bold: true),
+
+                if (isDetails) ...[
+                  const SizedBox(height: 26),
+                  const Text(
+                    'Төлбөрийн хэрэгслээ сонго',
+                    style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
+                  ),
+                  const SizedBox(height: 12),
+                  for (var i = 0; i < _methods.length; i++)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 10),
+                      child: Material(
+                        color: i == _selectedIndex
+                            ? const Color(0xFFE9F3F2)
+                            : const Color(0xFFFAFAFA),
+                        borderRadius: BorderRadius.circular(16),
+                        clipBehavior: Clip.antiAlias,
+                        child: ListTile(
+                          minTileHeight: 72,
+                          selected: i == _selectedIndex,
+                          selectedColor: AppColors.primary,
+                          textColor: Colors.grey.shade700,
+                          iconColor: Colors.grey.shade700,
+                          leading: CircleAvatar(
+                            backgroundColor: Colors.white,
+                            child: Icon(
+                              i == 0 ? Icons.credit_card : Icons.account_balance_wallet,
+                              color: i == _selectedIndex
+                                  ? AppColors.primary
+                                  : Colors.grey,
+                            ),
+                          ),
+                          title: Text(
+                            _methods[i],
+                            style: const TextStyle(fontWeight: FontWeight.w600),
+                          ),
+                          trailing: Icon(
+                            i == _selectedIndex
+                                ? Icons.radio_button_checked
+                                : Icons.radio_button_unchecked,
+                          ),
+                          onTap: () => setState(() => _selectedIndex = i),
+                        ),
+                      ),
+                    ),
+                ] else if (receipt != null) ...[
+                  const SizedBox(height: 10),
+                  Center(
+                    child: QrImageView(
+                      data: receipt.id,
+                      size: 104,
+                      backgroundColor: Colors.white,
+                      semanticsLabel: 'Гүйлгээний дугаарын QR код',
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+
+          Padding(
+            padding: EdgeInsets.fromLTRB(
+              receipt == null ? 24 : 44,
+              8,
+              receipt == null ? 24 : 44,
+              14,
+            ),
+            child: receipt == null
+                ? _FilledButton(
+                    label: isDetails ? 'Төлөх' : 'Баталгаажуулах',
+                    busy: widget.busy,
+                    onTap: isDetails
+                        ? widget.onDone
+                        : () => widget.onConfirm(feeCents, method),
+                  )
+                : _OutlineButton(
+                    label: 'Share Receipt',
+                    busy: false,
+                    onTap: () async {
+                      final text = [
+                        'Төлбөрийн баримт — ${bill.title}',
+                        'Төлөв: Хийгдсэн',
+                        'Төлбөрийн хэрэгсэл: $method',
+                        'Огноо: $date, $time',
+                        'Гүйлгээний дугаар: ${receipt.id}',
+                        'Үнэ: $price',
+                        'Хураамж: $fee',
+                        'Нийт: $total',
+                      ].join('\n');
+                      // Android-ын хуваалцах цэсийг Flutter-ийн platform сувгаар нээнэ.
+                      try {
+                        await SystemChannels.platform.invokeMethod<void>(
+                          'Share.invoke',
+                          text,
+                        );
+                      } catch (_) {
+                        if (!context.mounted) return;
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(
+                            content: Text('Баримт хуваалцах цэсийг нээж чадсангүй.'),
+                          ),
+                        );
+                      }
+                    },
+                  ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _infoRow(
+    String label,
+    String value, {
+    bool bold = false,
+    Color? valueColor,
+    Widget? trailing,
+  }) {
+    final weight = bold ? FontWeight.bold : FontWeight.normal;
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 5),
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(
+              label,
+              style: TextStyle(color: Colors.grey.shade700, fontWeight: weight),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              value,
+              textAlign: TextAlign.end,
+              maxLines: trailing == null ? null : 1,
+              overflow: trailing == null ? null : TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 16, color: valueColor, fontWeight: weight),
+            ),
+          ),
+          ?trailing,
+        ],
+      ),
+    );
+  }
+}
+
 
 class _ChargeView extends StatefulWidget {
   final WalletService wallet;
@@ -321,10 +763,8 @@ class _AccountOption {
 
 class _ChargeViewState extends State<_ChargeView> {
   static const _accounts = [
-    _AccountOption('Bank Link', 'Connect your bank\naccount to deposit & fund',
-        Icons.account_balance),
-    _AccountOption('Microdeposits', 'Connect bank in 5-7 days',
-        Icons.monetization_on),
+    _AccountOption('Bank Link', 'Connect your bank\naccount to deposit & fund',Icons.account_balance),
+    _AccountOption('Microdeposits', 'Connect bank in 5-7 days',Icons.monetization_on),
     _AccountOption('Paypal', 'Connect you paypal account', Icons.paypal),
   ];
 
@@ -366,7 +806,7 @@ class _ChargeViewState extends State<_ChargeView> {
       _snack('хоосон талбар байж болохгүй');
       return;
     }
-    if(MONTH<=1 || MONTH>=12){
+    if(MONTH<1 || MONTH>12){
       _snack('MM дээр боломжийн утга оруул');
       return;
     }
@@ -375,10 +815,10 @@ class _ChargeViewState extends State<_ChargeView> {
     final currentYear = now.year;
     final currentMonth = now.month;
 
-    if (currentYear>=expYEAR) {
+    if (currentYear>expYEAR) {
       _snack('Хугацаа нь дууссан байна');
       return;
-    }else if(currentYear==expYEAR && currentMonth>=MONTH){
+    }else if(currentYear==expYEAR && currentMonth>MONTH){
       _snack('Хугацаа дууссан байна');
       return;
     }
@@ -704,7 +1144,7 @@ class _PayViewState extends State<_PayView> {
       _snack('Гүйлгээний нэрээ сонгоно уу');
       return;
     }
-    if (amount == null || amount <= 0) {
+    if (amount == null || !(amount * 100).isFinite || amount < 0.005) {
       _snack('Үнийн дүнг зөв оруулна уу');
       return;
     }
@@ -911,6 +1351,54 @@ class _OutlineButton extends StatelessWidget {
   }
 }
 
+class _FilledButton extends StatelessWidget {
+  final String label;
+  final bool busy;
+  final VoidCallback? onTap;
+
+  const _FilledButton({required this.label, required this.busy, required this.onTap});
+
+  @override
+  Widget build(BuildContext context) {
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(28),
+        gradient: const LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [Color(0xFF65AAA3), AppColors.primary],
+        ),
+        boxShadow: const [
+          BoxShadow(color: Color(0x33438883), blurRadius: 12, offset: Offset(0, 5)),
+        ],
+      ),
+      child: SizedBox(
+        width: double.infinity,
+        height: 52,
+        child: FilledButton(
+          onPressed: busy ? null : onTap,
+          style: FilledButton.styleFrom(
+            backgroundColor: Colors.transparent,
+            disabledBackgroundColor: Colors.transparent,
+            foregroundColor: Colors.white,
+            shape: const StadiumBorder(),
+          ),
+          child: busy
+              ? const SizedBox(
+                  width: 20,
+                  height: 20,
+                  child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                )
+              : Text(
+                  label,
+                  style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                ),
+        ),
+      ),
+    );
+  }
+}
+
 // ======================= Top bar =======================
 
 class _WalletTopBar extends StatelessWidget {
@@ -919,11 +1407,14 @@ class _WalletTopBar extends StatelessWidget {
   final VoidCallback? onNotificationTap;
   final VoidCallback? onBack;
 
+  final Widget? trailing;
+
   const _WalletTopBar({
     required this.title,
     required this.hasUnreadNotifications,
     this.onNotificationTap,
     this.onBack,
+    this.trailing,
   });
 
   @override
@@ -955,7 +1446,7 @@ class _WalletTopBar extends StatelessWidget {
                 fontWeight: FontWeight.w700,
               ),
             ),
-            Material(
+            trailing ?? Material(
               color: Colors.white.withOpacity(0.14),
               borderRadius: BorderRadius.circular(12),
               child: InkWell(
@@ -1126,13 +1617,15 @@ class _TileIcon extends StatelessWidget {
 
 class _TransactionRow extends StatelessWidget {
   final TransactionItem item;
-
   const _TransactionRow({required this.item});
 
   @override
   Widget build(BuildContext context) {
     final color = item.isIncome ? _green : _red;
     final sign = item.isIncome ? '+' : '-';
+    final amountText = item.amount == item.amount.truncateToDouble()
+        ? formatMoney(item.amount)
+        : item.amount.toStringAsFixed(2);
 
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 8),
@@ -1160,7 +1653,7 @@ class _TransactionRow extends StatelessWidget {
             ),
           ),
           Text(
-            '$sign \$${formatMoney(item.amount)}',
+            '$sign \$$amountText',
             style: TextStyle(
               fontSize: 15,
               fontWeight: FontWeight.w700,

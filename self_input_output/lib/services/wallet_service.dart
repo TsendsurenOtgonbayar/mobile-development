@@ -34,9 +34,6 @@ class WalletService {
 
   DocumentReference<Map<String, dynamic>> get _user =>
       _db.collection('users').doc(uid);
-
-  // ---------- Картууд ----------
-  // ЛАБОРАТОРИЙН ТУРШИЛТ: жинхэн картын мэдээлэл оруулахгүй
   Future<void> addCard({
     required String holderName,
     required String cardNumber,
@@ -44,7 +41,18 @@ class WalletService {
     required String expiry,
     required String value,
   }) {
-    return _user.collection('cards').add({
+    final batch=_db.batch();
+    final income= TransactionItem(
+      id:'',
+      title:'Картнаас татсан',
+      date:DateTime.now(),
+      amount:double.parse(value),
+      isIncome:true,
+    );
+    batch.set(_user.collection('transactions').doc(),income.toMap());
+
+    batch.set(_user.collection('cards').doc(),
+    {
       'holderName': holderName,
       'cardNumber': cardNumber,
       'cvc': cvc,
@@ -52,10 +60,8 @@ class WalletService {
       'value': value,
       'createdAt': FieldValue.serverTimestamp(),
     });
+    return batch.commit();
   }
-
-  // ---------- Аккаунт холбох ----------
-  // linkedAccounts-д хадгалаад, нэг дор +1000$ income гүйлгээ нэмнэ
   Future<void> linkAccount(String type) {
     final batch = _db.batch();
 
@@ -75,8 +81,18 @@ class WalletService {
 
     return batch.commit();
   }
+  double getBalance(List<TransactionItem> transactions){
+      double balance=0;
+      for(final item in transactions){
+          if (item.isIncome) {
+            balance+=item.amount;
+          }else{
+            balance-=item.amount;
+            }
+        }
+      return balance;
+    }
 
-  // ---------- Гүйлгээний төрлүүд ----------
   Stream<List<ExpenseType>> watchExpenseTypes() {
     return _user.collection('expenseTypes').orderBy('title').snapshots().map(
           (snap) => snap.docs
@@ -88,8 +104,6 @@ class WalletService {
               .toList(),
         );
   }
-
-  // Нэг удаа л үүснэ. Хоосон байвал Netflix, Youtube, Spotify нэмнэ
   Future<void> seedExpenseTypesIfEmpty() async {
     final col = _user.collection('expenseTypes');
     final snap = await col.limit(1).get();

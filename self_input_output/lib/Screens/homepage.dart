@@ -207,9 +207,6 @@ class HomeHeader extends StatelessWidget {
     );
   }
 }
-
-// ======================= BalanceCard =======================
-
 class BalanceCard extends StatelessWidget {
   final double balance;
   final double income;
